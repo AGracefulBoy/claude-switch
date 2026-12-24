@@ -1,0 +1,641 @@
+#!/usr/bin/env python3
+"""claude-switch：在自己的多个 Claude 账号之间切换桌面端登录，并让会话列表跟着走。
+
+只用标准库；不联网、不读钥匙串、不解密。登录数据保持 Claude 加密后的原样，只做整体替换。
+"""
+import argparse
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+BUNDLE_ID = "com.anthropic.claudefordesktop"
+# config.json 里跟着账号走的键，其余设置所有账号共用
+AUTH_KEYS = ("oauth:tokenCache", "oauth:tokenCacheV2", "lastKnownAccountUuid", "lastActiveOrgUuid")
+TOKEN_KEY = "oauth:tokenCacheV2"
+COOKIES = ("Cookies", "Cookies-journal")
+# 会话条目里属于某个账号自己的内容（远程会话、星标、连接器），不带到别的账号
+ACCOUNT_ONLY = ("bridgeSessionIds", "cloudSessionId", "remoteControlKeptServerCopyId", "isStarred",
+                "remoteMcpServersConfig", "enabledMcpTools", "connectorWireNames", "connectorKeyHolders")
+# Claude 退出时留下的“被打断”标记，留着会在下次启动时自动续跑
+QUIT_MARKS = ("interruptedByQuitAt", "interruptedUnseenResume", "interruptedAwaitingPerson")
+QUIT_TIMEOUT = 60
+COOKIE_SETTLE = 35  # Chromium 最迟约 30 秒才把新登录的 Cookie 写盘
+KEEP_BACKUPS = 10
+
+
+class SwitchError(Exception):
+    """可以直接给用户看的错误。"""
+
+
+# ---------- 文件读写 ----------
+
+def make_dirs(path):
+    """新建的每一层目录都只给本人（os.makedirs 的 mode 管不到中间层）。"""
+    old = os.umask(0o077)
+    try:
+        os.makedirs(path, exist_ok=True)
+    finally:
+        os.umask(old)
+
+
+def write_bytes(path, data, mtime=None):
+    """先写临时文件再替换，权限只给本人。"""
+    make_dirs(os.path.dirname(path))
+    fd, tmp = tempfile.mkstemp(prefix=".claude-switch-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if mtime is not None:
+            os.utime(tmp, (mtime, mtime))
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def read_json(path):
+    try:
+        data = json.loads(read_bytes(path).decode("utf-8-sig"))
+    except ValueError:
+        raise SwitchError("%s 不是有效的 JSON，已停止" % path)
+    if not isinstance(data, dict):
+        raise SwitchError("%s 的格式不认识，已停止" % path)
+    return data
+
+
+def write_json(path, data, mtime=None):
+    text = json.dumps(data, ensure_ascii=False, indent="\t")
+    write_bytes(path, text.encode("utf-8", "surrogatepass"), mtime)
+
+
+def mirror(src, dst):
+    """让 dst 和 src 一致；src 不存在时 dst 也删掉。"""
+    if src and os.path.exists(src):
+        write_bytes(dst, read_bytes(src), os.stat(src).st_mtime)
+    elif os.path.exists(dst):
+        os.unlink(dst)
+
+
+# ---------- Claude 进程 ----------
+
+class ClaudeApp:
+    def __init__(self):
+        self.bundle = None
+
+    @staticmethod
+    def _processes():
+        # 不用 pgrep：它会漏掉自己的上级进程
+        out = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,comm="], stdout=subprocess.PIPE, check=True,
+                             universal_newlines=True, errors="replace").stdout
+        procs = {}
+        for line in out.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) == 3:
+                procs[int(parts[0])] = (int(parts[1]), parts[2].strip())
+        return procs
+
+    @staticmethod
+    def _is_main(command):
+        return os.path.basename(command) == "Claude" and "/Contents/MacOS/" in command
+
+    def running(self):
+        return any(self._is_main(cmd) for _, cmd in self._processes().values())
+
+    def inside(self):
+        """本脚本是不是由 Claude 桌面端启动的（那样退出 Claude 会连带中断切换）。"""
+        procs, pid = self._processes(), os.getpid()
+        for _ in range(64):
+            if pid not in procs:
+                return False
+            pid, cmd = procs[pid]
+            if self._is_main(cmd):
+                return True
+        return False
+
+    def quit(self):
+        for _, cmd in self._processes().values():
+            if self._is_main(cmd):
+                self.bundle = cmd.split("/Contents/MacOS/")[0]
+        try:
+            r = subprocess.run(["/usr/bin/osascript", "-e", 'tell application id "%s" to quit' % BUNDLE_ID],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=15,
+                               universal_newlines=True, errors="replace")
+            if "-1743" in r.stderr:
+                raise SwitchError("终端没有权限控制 Claude。请到“系统设置 → 隐私与安全性 → 自动化”里允许后再试")
+            if "-128" in r.stderr:
+                raise SwitchError("你取消了退出 Claude，什么都没改")
+        except subprocess.TimeoutExpired:
+            pass  # Claude 可能正在询问是否停止会话，继续等
+        deadline = time.time() + QUIT_TIMEOUT
+        while time.time() < deadline:
+            if not self.running():
+                time.sleep(1)  # 留时间给子进程放开文件
+                if not self.running():
+                    return
+            time.sleep(0.3)
+        raise SwitchError("Claude 在 %d 秒内没有退出，已取消，什么都没改。请看看它是否弹窗询问要不要停止会话"
+                          % QUIT_TIMEOUT)
+
+    def open(self):
+        target = [self.bundle] if self.bundle else ["-b", BUNDLE_ID]
+        if subprocess.run(["/usr/bin/open"] + target).returncode != 0:
+            print("⚠ Claude 没有自动打开，请手动打开。")
+
+    def wait(self, seconds):
+        time.sleep(seconds)
+
+
+# ---------- 切换 ----------
+
+class Switcher:
+    def __init__(self, claude_dir, home, projects_dir, app, say=print):
+        self.dir, self.home, self.projects, self.app, self.say = claude_dir, home, projects_dir, app, say
+        self.config = os.path.join(claude_dir, "config.json")
+        self.journal = self.config + ".journal"
+        self.sessions = os.path.join(claude_dir, "claude-code-sessions")
+        self.state_path = os.path.join(home, "state.json")
+        self.pending = os.path.join(home, "pending.json")
+        self.state = read_json(self.state_path) if os.path.exists(self.state_path) else {}
+        self.state.setdefault("accounts", {})
+
+    def save_state(self):
+        write_json(self.state_path, self.state)
+
+    def profile(self, uuid):
+        return os.path.join(self.home, "accounts", uuid)
+
+    def has_profile(self, uuid):
+        return os.path.exists(os.path.join(self.profile(uuid), "config.json"))
+
+    def cookie_files(self):
+        base = os.path.join(self.dir, "Network")
+        base = base if os.path.isdir(base) else self.dir
+        return [os.path.join(base, c) for c in COOKIES]
+
+    def live_files(self):
+        return [self.config, self.journal] + self.cookie_files()
+
+    def active(self):
+        cfg = read_json(self.config)
+        return cfg.get("lastKnownAccountUuid") if cfg.get(TOKEN_KEY) else None
+
+    def label(self, uuid):
+        name = self.state["accounts"].get(uuid, {}).get("name")
+        return name or "未命名（%s）" % uuid[:8]
+
+    def find(self, key):
+        hits = [u for u, a in self.state["accounts"].items() if a.get("name") == key]
+        if not hits and len(key) >= 4:
+            hits = [u for u in self.state["accounts"] if u.startswith(key)]
+        if len(hits) != 1:
+            raise SwitchError("没有找到账号“%s”，用 claude-switch list 查看已保存的账号" % key)
+        return hits[0]
+
+    def check_format(self):
+        """出现不认识的登录字段就停下，避免只换了一半。"""
+        cfg = read_json(self.config)
+        unknown = [k for k in cfg if k.startswith("oauth:tokenCache") and k not in AUTH_KEYS]
+        if unknown:
+            raise SwitchError("Claude 换了登录信息的保存方式（%s），本工具需要更新，已停止" % "、".join(unknown))
+
+    def settle_journal(self):
+        """config.json.journal 是 Claude 还没落盘的最后一次设置，按它自己启动时的规则处理。
+        首行：<数据 sha256> <所基于的 config.json 的 sha256> …，之后是数据。"""
+        if not os.path.exists(self.journal):
+            return
+        head, sep, data = read_bytes(self.journal).partition(b"\n")
+        sums = head.decode("ascii", "replace").split(" ")
+
+        def digest(s):
+            return len(s) == 64 and all(c in "0123456789abcdef" for c in s)
+        if sep and (len(sums) < 2 or not digest(sums[0])
+                    or not all(digest(s) or s in ("-", ".") for s in sums[1:])):
+            raise SwitchError("Claude 的设置日志格式不认识，已停止。重新打开 Claude 后再试一次")
+        if sep and hashlib.sha256(data).hexdigest() == sums[0] \
+                and hashlib.sha256(read_bytes(self.config)).hexdigest() in sums[1:]:
+            try:
+                valid = isinstance(json.loads(data.decode("utf-8-sig")), dict)
+            except ValueError:
+                valid = False
+            if valid:
+                write_bytes(self.config, data)
+        os.unlink(self.journal)
+
+    # -- 备份与还原 --
+
+    def backup(self):
+        root = os.path.join(self.home, "backups")
+        base = path = os.path.join(root, time.strftime("%Y%m%d-%H%M%S"))
+        n = 1
+        while os.path.exists(path):
+            n += 1
+            path = "%s-%d" % (base, n)
+        make_dirs(path)
+        for f in self.live_files():
+            mirror(f, os.path.join(path, os.path.basename(f)))
+        for old in sorted(os.listdir(root))[:-KEEP_BACKUPS]:
+            shutil.rmtree(os.path.join(root, old))
+        return path
+
+    def restore(self, path):
+        if not os.path.exists(os.path.join(path, "config.json")):
+            raise SwitchError("备份不完整：%s" % path)
+        for f in self.live_files():
+            mirror(os.path.join(path, os.path.basename(f)), f)
+
+    def recover(self):
+        """上次切换中途被强行终止时，先恢复到切换前。Claude 必须已退出。"""
+        if os.path.exists(self.pending):
+            self.restore(read_json(self.pending)["backup"])
+            os.unlink(self.pending)
+            self.say("上次切换没有完成，已恢复到那次切换前的登录状态。")
+
+    # -- 登录档案 --
+
+    def save_profile(self, uuid):
+        cfg = read_json(self.config)
+        path = self.profile(uuid)
+        write_json(os.path.join(path, "config.json"), {k: cfg[k] for k in AUTH_KEYS if k in cfg})
+        for f in self.cookie_files():
+            mirror(f, os.path.join(path, os.path.basename(f)))
+        self.state["accounts"].setdefault(uuid, {})["savedAt"] = int(time.time())
+
+    def load_profile(self, uuid):
+        """换成某个账号的登录；uuid 为 None 时清空，让 Claude 显示登录页（不会注销旧登录）。"""
+        saved = {}
+        if uuid:
+            saved = read_json(os.path.join(self.profile(uuid), "config.json"))
+            if saved.get("lastKnownAccountUuid") != uuid or not saved.get(TOKEN_KEY):
+                raise SwitchError("“%s”保存的登录信息不完整，请重新添加" % self.label(uuid))
+        cfg = read_json(self.config)
+        for k in AUTH_KEYS:
+            cfg.pop(k, None)
+        cfg.update({k: v for k, v in saved.items() if k in AUTH_KEYS})
+        for f in self.cookie_files():
+            mirror(os.path.join(self.profile(uuid), os.path.basename(f)) if uuid else None, f)
+        write_json(self.config, cfg)
+
+    # -- 会话列表 --
+
+    def org_folder(self, uuid):
+        """账号当前组织的会话目录；判断不出来时返回 None。"""
+        for path in (self.config, os.path.join(self.profile(uuid), "config.json")):
+            if os.path.exists(path):
+                cfg = read_json(path)
+                if cfg.get("lastKnownAccountUuid") == uuid and cfg.get("lastActiveOrgUuid"):
+                    return os.path.join(self.sessions, uuid, cfg["lastActiveOrgUuid"])
+        folders = [d for d in glob.glob(os.path.join(self.sessions, uuid, "*")) if os.path.isdir(d)]
+        return folders[0] if len(folders) == 1 else None
+
+    def entries(self, uuid):
+        for path in sorted(glob.glob(os.path.join(self.sessions, uuid, "*", "local_*.json"))):
+            try:
+                yield path, read_json(path)
+            except (SwitchError, OSError):
+                self.say("跳过读不了的会话条目：%s" % os.path.basename(path))
+
+    def plan_sync(self, target, sources):
+        """返回 (目标目录, [(来源路径, 目标路径, 内容, 是否更新)], 跳过的无正文数量)。只读。"""
+        folder = self.org_folder(target)
+        if not folder:
+            return None, [], 0
+
+        def local_id(path):
+            return os.path.basename(path)[len("local_"):-len(".json")]
+
+        def when(entry):
+            at = entry.get("lastActivityAt")
+            return at if isinstance(at, (int, float)) else 0
+
+        transcripts = {os.path.basename(p)[:-len(".jsonl")]
+                       for p in glob.glob(os.path.join(self.projects, "*", "*.jsonl"))}
+        everyone = [target] + [s for s in sources if s != target]
+        found = {u: list(self.entries(u)) for u in everyone}
+        # 在任何一边删掉的会话都不再带过来；本工具自己从不删除会话
+        deleted = {os.path.basename(p)[len("deleted_"):] for u in everyone
+                   for p in glob.glob(os.path.join(self.sessions, u, "*", "deleted_*"))}
+        gone = {d.get("cliSessionId") for items in found.values() for p, d in items if local_id(p) in deleted}
+        own = {os.path.basename(p): d for p, d in found[target] if os.path.dirname(p) == folder}
+        own_ids = {d.get("cliSessionId") for d in own.values()}
+
+        plan, missing = [], set()
+        for path, data in sorted((i for u in everyone[1:] for i in found[u]), key=lambda i: -when(i[1])):
+            name, cli = os.path.basename(path), data.get("cliSessionId")
+            if not cli or local_id(path) in deleted or cli in gone:
+                continue
+            mine = own.get(name)
+            if mine is None and (cli in own_ids or os.path.exists(os.path.join(folder, name))):
+                continue  # 已经有这个会话，或者同名条目读不了，都不覆盖
+            if mine is not None and when(data) <= when(mine):
+                continue
+            if cli not in transcripts:
+                missing.add(cli)
+                continue
+            new = {k: v for k, v in data.items() if k not in ACCOUNT_ONLY and k not in QUIT_MARKS}
+            new.update({k: mine[k] for k in ACCOUNT_ONLY if mine and k in mine})
+            plan.append((path, os.path.join(folder, name), new, mine is not None))
+            own[name] = new
+            own_ids.add(cli)
+        return folder, plan, len(missing)
+
+    def sync(self, target, sources, keep):
+        folder, plan, missing = self.plan_sync(target, sources)
+        if not folder:
+            self.say("会话没有同步：还不知道这个账号的会话目录。在 Claude 里打开一次 Code 页，再运行 claude-switch sync。")
+            return
+        done = []
+        try:
+            for src, dst, data, update in plan:
+                saved = os.path.join(keep, "sessions", os.path.basename(dst)) if update else None
+                if update:
+                    mirror(dst, saved)
+                done.append((saved, dst))
+                write_json(dst, data, os.stat(src).st_mtime)
+        except BaseException:
+            for saved, dst in done:
+                mirror(saved, dst)
+            raise
+        added = sum(1 for p in plan if not p[3])
+        self.say("会话同步：新增 %d 条，更新 %d 条%s。" % (
+            added, len(plan) - added, "，跳过 %d 条正文已丢失的" % missing if missing else ""))
+
+    def clear_quit_marks(self, uuid, since):
+        """去掉这次退出留下的标记：不替用户自动续跑被打断的会话。"""
+        n = 0
+        for path, data in list(self.entries(uuid)):
+            at = data.get("interruptedByQuitAt")
+            if isinstance(at, (int, float)) and at >= since * 1000:
+                write_json(path, {k: v for k, v in data.items() if k not in QUIT_MARKS}, os.stat(path).st_mtime)
+                n += 1
+        if n:
+            self.say("有 %d 个会话在切换时被打断，不会自动继续，需要时请自己发消息接着聊。" % n)
+
+    # -- 命令 --
+
+    def run_closed(self, change):
+        """退出 Claude → 备份 → change() → 重新打开；失败时还原登录状态。"""
+        if self.app.inside():
+            raise SwitchError("请在系统自带的“终端”里运行：在 Claude 里执行的话，退出 Claude 会把切换一起中断")
+        if not os.path.exists(self.config):
+            raise SwitchError("没有找到 Claude 桌面端的数据：%s" % self.dir)
+        make_dirs(self.home)
+        with open(os.path.join(self.home, "lock"), "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise SwitchError("另一个 claude-switch 正在运行")
+            self._run_closed(change)
+
+    def _run_closed(self, change):
+        if not os.path.exists(self.pending):
+            self.check_format()
+        started = time.time()
+        if self.app.running():
+            current = self.active()
+            if current and (not self.has_profile(current) or self.state.get("adding")):
+                self.say("第一次保存这个账号，等 %d 秒让 Claude 把登录写完……" % COOKIE_SETTLE)
+                self.app.wait(COOKIE_SETTLE)
+            self.say("正在退出 Claude……")
+            started = time.time()
+            self.app.quit()
+        reopen = True
+        try:
+            self.recover()
+            path = self.backup()
+            if self.app.running():
+                raise SwitchError("Claude 又被打开了，已取消，什么都没改")
+            before = json.dumps(self.state)
+            write_json(self.pending, {"backup": path})
+            try:
+                self.settle_journal()
+                self.check_format()
+                current = self.active()
+                if current:
+                    self.save_profile(current)
+                change(path)
+                self.save_state()
+            except BaseException:
+                self.state = json.loads(before)
+                try:
+                    self.restore(path)
+                except BaseException:
+                    reopen = False
+                    self.say("⚠ 还原也失败了，先不要打开 Claude，再运行一次 claude-switch 会重试还原。\n"
+                             "  切换前的文件在：%s" % path)
+                    raise
+                os.unlink(self.pending)
+                self.say("没有成功，已恢复到切换前的登录状态。")
+                raise
+            os.unlink(self.pending)
+            if current:
+                try:
+                    self.clear_quit_marks(current, started)
+                except OSError as e:
+                    self.say("⚠ 被打断的会话可能会自动继续：%s" % e)
+        finally:
+            if reopen:
+                self.app.open()
+
+    def add(self):
+        def change(_):
+            self.load_profile(None)
+            self.state["adding"] = True
+        self.run_closed(change)
+        self.say("Claude 已打开登录页。登录另一个账号后，运行 claude-switch name <名称> 给它起名。")
+
+    def use(self, uuid):
+        if not self.has_profile(uuid):
+            raise SwitchError("“%s”还没有保存登录信息" % self.label(uuid))
+        if not os.path.exists(self.pending) and self.active() == uuid:
+            raise SwitchError("当前已经是“%s”" % self.label(uuid))
+        self.switch_and_sync(uuid)
+        self.say("已切换到“%s”。" % self.label(uuid))
+
+    def sync_current(self, sources=None):
+        uuid = self.active()
+        if not uuid:
+            raise SwitchError("Claude 当前没有登录")
+        self.switch_and_sync(uuid, sources)
+
+    def switch_and_sync(self, uuid, sources=None):
+        def change(backup):
+            if self.active() != uuid:
+                self.load_profile(uuid)
+            self.state.pop("adding", None)
+            # 同步失败只撤销同步，登录照样切换
+            try:
+                self.sync(uuid, self.sync_sources(uuid) if sources is None else sources, backup)
+            except (OSError, SwitchError) as e:
+                self.say("⚠ 会话同步失败，已撤销同步：%s" % e)
+        self.run_closed(change)
+
+    def sync_sources(self, target):
+        return [u for u, a in self.state["accounts"].items() if u != target and a.get("share", True)]
+
+    def name(self, name):
+        uuid = self.active()
+        if not uuid:
+            raise SwitchError("Claude 当前没有登录")
+        if any(a.get("name") == name and u != uuid for u, a in self.state["accounts"].items()):
+            raise SwitchError("名称“%s”已经被另一个账号用了" % name)
+        self.state["accounts"].setdefault(uuid, {})["name"] = name
+        self.save_state()
+        self.say("当前账号已命名为“%s”。" % name)
+
+    def share(self, uuid, on):
+        self.state["accounts"][uuid]["share"] = on
+        self.save_state()
+        self.say("“%s”的会话%s同步给其他账号。" % (self.label(uuid), "会" if on else "不会"))
+
+    def remove(self, uuid):
+        if uuid == self.active():
+            raise SwitchError("不能删除当前登录的账号，先切换到别的账号")
+        name = self.label(uuid)
+        if os.path.isdir(self.profile(uuid)):
+            shutil.rmtree(self.profile(uuid))
+        del self.state["accounts"][uuid]
+        self.save_state()
+        self.say("已删除“%s”保存的登录信息，会话没有动。最近的备份里可能还有它的登录数据。" % name)
+
+    def rows(self):
+        active = self.active()
+        uuids = list(self.state["accounts"])
+        if active and active not in uuids:
+            uuids.insert(0, active)
+        for u in uuids:
+            a = self.state["accounts"].get(u, {})
+            n = len(glob.glob(os.path.join(self.sessions, u, "*", "local_*.json")))
+            saved = "登录保存于 " + time.strftime("%m-%d %H:%M", time.localtime(a["savedAt"])) \
+                if a.get("savedAt") else "登录还没保存"
+            yield u, "%s %s  会话 %d 条，%s%s" % (
+                "●" if u == active else "○", self.label(u), n, saved, "" if a.get("share", True) else "，会话不共享")
+
+    def list(self):
+        for _, text in self.rows():
+            self.say(text)
+
+    def preview(self, uuid, sources=None):
+        folder, plan, missing = self.plan_sync(uuid, self.sync_sources(uuid) if sources is None else sources)
+        self.say("预演，不会改任何东西。目标账号：%s" % self.label(uuid))
+        if not folder:
+            self.say("还不知道这个账号的会话目录，不会同步。")
+        for _, _, data, update in plan:
+            self.say("  %s %s" % ("更新" if update else "新增", data.get("title") or "（无标题）"))
+        self.say("共 %d 条，另有 %d 条正文已丢失会跳过。" % (len(plan), missing))
+
+
+# ---------- 命令行 ----------
+
+def menu(sw):
+    rows = list(sw.rows())
+    print("Claude 账号：")
+    for i, (_, text) in enumerate(rows, 1):
+        print("  %d. %s" % (i, text))
+    print("  a. 添加另一个账号\n  n. 给当前账号起名\n  s. 把会话同步到当前账号\n  q. 退出")
+    choice = input("选择：").strip().lower()
+    if choice.isdigit() and 1 <= int(choice) <= len(rows):
+        sw.use(rows[int(choice) - 1][0])
+    elif choice == "a":
+        sw.add()
+    elif choice == "n":
+        name = input("名称：").strip()
+        if name:
+            sw.name(name)
+    elif choice == "s":
+        sw.sync_current()
+
+
+def parse(argv):
+    p = argparse.ArgumentParser(prog="claude-switch",
+                                description="切换 Claude 桌面端账号，会话列表跟着走。不带参数时显示菜单。")
+    sub = p.add_subparsers(dest="cmd")
+    sub.add_parser("list", help="列出账号")
+    sub.add_parser("add", help="保存当前账号，并打开登录页添加另一个")
+    sub.add_parser("name", help="给当前登录的账号起名").add_argument("name")
+    use = sub.add_parser("use", help="切换到某个账号")
+    use.add_argument("account")
+    use.add_argument("--dry-run", action="store_true", help="只看会同步哪些会话")
+    sync = sub.add_parser("sync", help="把其他账号的会话同步到当前账号")
+    sync.add_argument("--from", dest="source", action="append", metavar="账号",
+                      help="只从指定账号同步，可以是没添加过的旧账号（目录名前几位），可重复")
+    sync.add_argument("--dry-run", action="store_true", help="只看会同步哪些会话")
+    share = sub.add_parser("share", help="设置某个账号的会话是否同步给其他账号")
+    share.add_argument("account")
+    share.add_argument("value", choices=["on", "off"])
+    sub.add_parser("remove", help="删除某个账号保存的登录信息").add_argument("account")
+    return p.parse_args(argv)
+
+
+def source_folders(sw, keys):
+    folders = [os.path.basename(d) for d in glob.glob(os.path.join(sw.sessions, "*")) if os.path.isdir(d)]
+    result = []
+    for key in keys:
+        hits = [u for u, a in sw.state["accounts"].items() if a.get("name") == key] \
+            or [f for f in folders if len(key) >= 4 and f.startswith(key)]
+        if len(hits) != 1:
+            raise SwitchError("没有找到账号目录“%s”" % key)
+        result.append(hits[0])
+    return result
+
+
+def run(sw, args):
+    if args.cmd is None:
+        menu(sw)
+    elif args.cmd == "list":
+        sw.list()
+    elif args.cmd == "add":
+        sw.add()
+    elif args.cmd == "name":
+        sw.name(args.name)
+    elif args.cmd == "use":
+        uuid = sw.find(args.account)
+        if args.dry_run:
+            sw.preview(uuid)
+        else:
+            sw.use(uuid)
+    elif args.cmd == "sync":
+        sources = source_folders(sw, args.source) if args.source else None
+        if not args.dry_run:
+            sw.sync_current(sources)
+        elif sw.active():
+            sw.preview(sw.active(), sources)
+        else:
+            raise SwitchError("Claude 当前没有登录")
+    elif args.cmd == "share":
+        sw.share(sw.find(args.account), args.value == "on")
+    elif args.cmd == "remove":
+        sw.remove(sw.find(args.account))
+
+
+def main(argv=None):
+    if sys.platform != "darwin":
+        sys.exit("只支持 macOS")
+    args = parse(argv)
+    user = os.path.expanduser("~")
+    claude_code = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(user, ".claude")
+    try:
+        run(Switcher(os.path.join(user, "Library", "Application Support", "Claude"),
+                     os.path.join(user, ".claude-switch"), os.path.join(claude_code, "projects"), ClaudeApp()), args)
+    except (SwitchError, OSError, subprocess.SubprocessError) as e:
+        sys.exit("✗ %s" % e)
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("\n已取消")
+
+
+if __name__ == "__main__":
+    main()
