@@ -168,6 +168,7 @@ class ClaudeApp:
 class Switcher:
     def __init__(self, claude_dir, home, projects_dir, app, say=print):
         self.dir, self.home, self.projects, self.app, self.say = claude_dir, home, projects_dir, app, say
+        self.step = lambda key: None  # 回报进行到哪一步，菜单栏应用用它显示进度
         # 第三方网关模式的数据在旁边另一个目录，两边的 deploymentMode 决定 Claude 用哪种模式
         self.dir3p = claude_dir + "-3p"
         self.mode_files = {"desktop-1p.json": os.path.join(claude_dir, "claude_desktop_config.json"),
@@ -476,13 +477,16 @@ class Switcher:
         if self.app.running():
             current = self.login()
             if current and (not self.has_profile(current) or self.state.get("adding")):
+                self.step("settle")
                 self.say("第一次保存这个账号，等 %d 秒让 Claude 把登录写完……" % COOKIE_SETTLE)
                 self.app.wait(COOKIE_SETTLE)
+            self.step("quit")
             self.say("正在退出 Claude……")
             started = time.time()
             self.app.quit()
         reopen = True
         try:
+            self.step("save")
             self.recover()
             path = self.backup()
             if self.app.running():
@@ -517,13 +521,17 @@ class Switcher:
                     self.say("⚠ 被打断的会话可能会自动继续：%s" % e)
         finally:
             if reopen:
+                self.step("open")
                 self.app.open()
 
     def add(self):
+        previous = self.active()
+
         def change(_):
+            self.step("login")
             self.load_profile(None)
             self.set_mode("1p")  # 否则配置过网关的 Claude 会直接进网关，而不是登录页
-            self.state["adding"] = True
+            self.state["adding"] = previous or True  # 记住从哪个账号来，不想加了可以切回去
         self.run_closed(change)
         self.say("Claude 已打开登录页，登录后回来给新账号起名。")
         if self.gateway():
@@ -545,6 +553,7 @@ class Switcher:
 
     def switch_and_sync(self, uuid, sources=None):
         def change(backup):
+            self.step("login")
             if uuid == GATEWAY:
                 self.set_mode("3p")
             else:
@@ -553,6 +562,7 @@ class Switcher:
                 self.set_mode("1p")
             self.state.pop("adding", None)
             # 同步失败只撤销同步，登录照样切换
+            self.step("sync")
             try:
                 self.sync(uuid, self.sync_sources(uuid) if sources is None else sources, backup)
             except (OSError, SwitchError) as e:
@@ -624,7 +634,10 @@ class Switcher:
                 "saved": True, "savedAt": None, "share": bool(self.state.get("gatewayShare")),
                 "sessions": count(GATEWAY), "current": active == GATEWAY, "gateway": gateway["name"],
                 "problem": self.gateway_problem()})
-        return {"accounts": accounts, "signedIn": bool(active), "claudeRunning": self.app.running(),
+        adding = self.state.get("adding")
+        return {"accounts": accounts, "adding": bool(adding),
+                "previous": adding if adding in [a["id"] for a in accounts if a["saved"]] else None,
+                "signedIn": bool(active), "claudeRunning": self.app.running(),
                 "unfinished": os.path.exists(self.pending)}
 
     def rows(self):
@@ -646,7 +659,12 @@ class Switcher:
     def preview_counts(self, uuid):
         _, plan, missing = self.plan_sync(uuid, self.sync_sources(uuid))
         updated = sum(1 for p in plan if p[3])
-        return {"added": len(plan) - updated, "updated": updated, "missing": missing}
+        sources = {}
+        for src, _, _, _ in plan:
+            folder = os.path.dirname(os.path.dirname(src))
+            key = GATEWAY if folder.startswith(self.dir3p + os.sep) else os.path.basename(folder)
+            sources[key] = sources.get(key, 0) + 1
+        return {"added": len(plan) - updated, "updated": updated, "missing": missing, "sources": sources}
 
     def preview(self, uuid, sources=None):
         folder, plan, missing = self.plan_sync(uuid, self.sync_sources(uuid) if sources is None else sources)
@@ -783,7 +801,10 @@ def main(argv=None):
         sys.exit("只支持 macOS")
     args = parse(argv)
     try:
-        run(make_switcher(), args)
+        sw = make_switcher()
+        if os.environ.get("CLAUDE_SWITCH_PROGRESS"):
+            sw.step = lambda key: print("@step " + key, flush=True)
+        run(sw, args)
     except (SwitchError, OSError, subprocess.SubprocessError) as e:
         sys.exit("✗ %s" % e)
     except (KeyboardInterrupt, EOFError):

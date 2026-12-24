@@ -538,9 +538,27 @@ class InterfaceTest(Base):
         self.two_accounts()
         self.chat(A, "one")
         self.chat(A, "two", transcript=False)
-        self.assertEqual(self.run_json("use", "乙", "--dry-run", "--json"), {"added": 1, "updated": 0, "missing": 1})
-        self.assertEqual(self.run_json("sync", "--dry-run", "--json"), {"added": 0, "updated": 0, "missing": 0})
+        self.assertEqual(self.run_json("use", "乙", "--dry-run", "--json"),
+                         {"added": 1, "updated": 0, "missing": 1, "sources": {A: 1}})
+        self.assertEqual(self.run_json("sync", "--dry-run", "--json"),
+                         {"added": 0, "updated": 0, "missing": 0, "sources": {}})
         self.assertEqual(self.app.quits, 0)
+
+    def test_steps_are_reported(self):
+        self.two_accounts()
+        steps = []
+        self.sw.step = steps.append
+        self.sw.use(B)
+        self.assertEqual(steps, ["quit", "save", "login", "sync", "open"])
+
+    def test_adding_remembers_where_to_go_back(self):
+        self.sw.name("甲")
+        self.sw.add()
+        s = self.run_json("list", "--json")
+        self.assertEqual((s["adding"], s["previous"], s["signedIn"]), (True, A, False))
+        self.sw.use(s["previous"])
+        s = self.run_json("list", "--json")
+        self.assertEqual((s["adding"], s["previous"], s["signedIn"]), (False, None, True))
 
     def test_rename_other_account(self):
         self.two_accounts()

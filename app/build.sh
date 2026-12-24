@@ -6,7 +6,7 @@ app="build/Claude Switch.app"
 rm -r "$app" 2>/dev/null || true
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp app/Info.plist "$app/Contents/"
-cp claude-switch "$app/Contents/Resources/"
+cp claude-switch app/AppIcon.icns "$app/Contents/Resources/"
 swiftc -O -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macosx13.0" \
   -o "$app/Contents/MacOS/ClaudeSwitch" app/ClaudeSwitch.swift
 codesign --force --sign - "$app"
