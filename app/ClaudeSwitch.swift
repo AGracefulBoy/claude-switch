@@ -28,7 +28,7 @@ struct Account: Decodable, Identifiable, Equatable {
     }
 }
 
-struct Status: Decodable {
+struct Status: Decodable, Equatable {
     let accounts: [Account]
     let signedIn: Bool
     let claudeRunning: Bool
@@ -39,7 +39,7 @@ struct Status: Decodable {
     var active: Account? { accounts.first(where: \.active) }
 }
 
-struct Counts: Decodable {
+struct Counts: Decodable, Equatable {
     let added: Int
     let updated: Int
     let sources: [String: Int]
@@ -172,13 +172,52 @@ final class Model: ObservableObject {
     @Published private var colors = UserDefaults.standard.dictionary(forKey: "colors") as? [String: Int] ?? [:]
     private var saving = false
 
-    /// 面板没打开时菜单栏图标也要跟着账号变。
+    private var loop: Task<Void, Never>?
+    private var visible = false
+    private var seen: [Date?] = []
+
     func start() {
-        Task {
-            while !Task.isCancelled {
-                await refresh()
-                try? await Task.sleep(for: .seconds(60))
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: .main) { _ in
+                Task { @MainActor in self.visibilityChanged() }
             }
+        watch()
+    }
+
+    /// 面板打开、关上或被完全挡住时调整刷新节奏。
+    func visibilityChanged() {
+        // 菜单栏图标自己也是窗口，按宽度排除
+        let now = NSApp.windows.contains { $0.isVisible && $0.occlusionState.contains(.visible) && $0.frame.width > 300 }
+        if now != visible {
+            visible = now
+            watch()
+        }
+    }
+
+    /// 看得见面板时每 5 秒刷新；看不见时只查文件时间，登录或账号变了才运行脚本更新菜单栏图标。
+    private func watch() {
+        loop?.cancel()
+        let visible = visible
+        loop = Task {
+            var first = true
+            while !Task.isCancelled {
+                let stamps = Self.stamps()
+                if visible || stamps != seen {
+                    await refresh()
+                    seen = stamps
+                }
+                if visible && (first || counts == nil) { await countSync() }
+                first = false
+                try? await Task.sleep(for: .seconds(visible ? 5 : 30), tolerance: .seconds(visible ? 1 : 10))
+            }
+        }
+    }
+
+    private static func stamps() -> [Date?] {
+        ["Library/Application Support/Claude/config.json",
+         "Library/Application Support/Claude/claude_desktop_config.json", ".claude-switch/state.json"].map {
+            let path = NSHomeDirectory() + "/" + $0
+            return (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
         }
     }
 
@@ -192,7 +231,7 @@ final class Model: ObservableObject {
                 (counts, open) = (nil, nil)
                 laterNaming = false
             }
-            status = latest
+            if latest != status { status = latest }  // 没有变化就不重画
             if case .detail(let id) = page, !latest.accounts.contains(where: { $0.id == id }) { page = .home }
         } catch {
             if status == nil { problem = error.localizedDescription }
@@ -201,7 +240,8 @@ final class Model: ObservableObject {
 
     func countSync() async {
         guard run == nil, status?.signedIn == true else { return }
-        counts = try? await Script.json(Counts.self, ["sync", "--dry-run", "--json"])
+        let latest = try? await Script.json(Counts.self, ["sync", "--dry-run", "--json"])
+        if latest != counts { counts = latest }
     }
 
     // 每个账号固定一种颜色，按出现顺序分配
@@ -471,15 +511,6 @@ struct Panel: View {
             .font(.system(size: 14)).foregroundStyle(Theme.ink)
             .frame(width: 360)
             .background(Theme.panel)
-            .task {
-                await model.refresh()
-                await model.countSync()
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(5))
-                    await model.refresh()
-                    if model.counts == nil { await model.countSync() }
-                }
-            }
     }
 
     @ViewBuilder private var content: some View {
