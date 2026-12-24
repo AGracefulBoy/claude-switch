@@ -432,7 +432,41 @@ struct LoginToggle: View {
 // MARK: - 应用
 
 #if !SNAPSHOT
-final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private var window: NSWindow?
+
+    /// 菜单栏图标可能被刘海或图标管理工具挡住，所以双击应用时直接显示窗口；开机自启时不弹。
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let atLogin = event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        if !atLogin { showWindow() }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        showWindow()
+        return false
+    }
+
+    private func showWindow() {
+        if window == nil {
+            let new = NSWindow(contentViewController: NSHostingController(rootView: Panel(model: Model.shared)))
+            new.title = "Claude Switch"
+            new.styleMask = [.titled, .closable, .miniaturizable]
+            new.isReleasedWhenClosed = false
+            new.collectionBehavior = .moveToActiveSpace
+            new.delegate = self
+            new.center()
+            window = new
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window = nil
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         Model.shared.busy == nil ? .terminateNow : .terminateCancel  // 切换中途不退出
     }
