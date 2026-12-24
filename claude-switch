@@ -10,10 +10,12 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 
 BUNDLE_ID = "com.anthropic.claudefordesktop"
 # config.json 里跟着账号走的键，其余设置所有账号共用
@@ -28,6 +30,7 @@ QUIT_MARKS = ("interruptedByQuitAt", "interruptedUnseenResume", "interruptedAwai
 QUIT_TIMEOUT = 60
 COOKIE_SETTLE = 35  # Chromium 最迟约 30 秒才把新登录的 Cookie 写盘
 KEEP_BACKUPS = 10
+GATEWAY = "gateway"  # 第三方网关在账号列表里的 ID
 
 
 class SwitchError(Exception):
@@ -78,8 +81,8 @@ def read_json(path):
     return data
 
 
-def write_json(path, data, mtime=None):
-    text = json.dumps(data, ensure_ascii=False, indent="\t")
+def write_json(path, data, mtime=None, indent="\t"):
+    text = json.dumps(data, ensure_ascii=False, indent=indent)
     write_bytes(path, text.encode("utf-8", "surrogatepass"), mtime)
 
 
@@ -165,6 +168,10 @@ class ClaudeApp:
 class Switcher:
     def __init__(self, claude_dir, home, projects_dir, app, say=print):
         self.dir, self.home, self.projects, self.app, self.say = claude_dir, home, projects_dir, app, say
+        # 第三方网关模式的数据在旁边另一个目录，两边的 deploymentMode 决定 Claude 用哪种模式
+        self.dir3p = claude_dir + "-3p"
+        self.mode_files = {"desktop-1p.json": os.path.join(claude_dir, "claude_desktop_config.json"),
+                           "desktop-3p.json": os.path.join(self.dir3p, "claude_desktop_config.json")}
         self.config = os.path.join(claude_dir, "config.json")
         self.journal = self.config + ".journal"
         self.sessions = os.path.join(claude_dir, "claude-code-sessions")
@@ -190,18 +197,65 @@ class Switcher:
     def live_files(self):
         return [self.config, self.journal] + self.cookie_files()
 
-    def active(self):
+    def login(self):
+        """config.json 里登录着的账号；网关模式下它也还在，只是没在用。"""
         cfg = read_json(self.config)
         return cfg.get("lastKnownAccountUuid") if cfg.get(TOKEN_KEY) else None
 
+    def active(self):
+        """Claude 现在用的是哪一项：账号 ID、GATEWAY 或 None（没登录）。"""
+        return GATEWAY if self.gateway() and self.mode() != "1p" else self.login()
+
+    def gateway(self):
+        """在 Claude 里配置好的第三方网关；没有则返回 None。只读地址，不读密钥。"""
+        library = os.path.join(self.dir3p, "configLibrary")
+        try:
+            applied = read_json(os.path.join(library, "_meta.json")).get("appliedId")
+            cfg = read_json(os.path.join(library, "%s.json" % applied))
+        except (OSError, SwitchError):
+            return None
+        provider = cfg.get("inferenceProvider")
+        if not provider:
+            return None
+        url = urllib.parse.urlsplit(str(cfg.get("inferenceGatewayBaseUrl") or ""))
+        return {"name": url.netloc or provider, "host": url.hostname, "port": url.port}
+
+    def gateway_problem(self):
+        """网关在本机时看看它有没有在运行；远程网关不去连接。"""
+        g = self.gateway()
+        if g and g["host"] in ("127.0.0.1", "localhost", "::1") and g["port"]:
+            try:
+                socket.create_connection((g["host"], g["port"]), timeout=0.5).close()
+            except OSError:
+                return "%s 没有在运行" % g["name"]
+        return None
+
+    def mode(self):
+        path = self.mode_files["desktop-1p.json"]
+        return read_json(path).get("deploymentMode") if os.path.exists(path) else None
+
+    def set_mode(self, mode):
+        if not self.gateway() and self.mode() != "3p":
+            return  # 没用过网关，不需要这个开关
+        for path in self.mode_files.values():
+            data = read_json(path) if os.path.exists(path) else {}
+            data["deploymentMode"] = mode
+            write_json(path, data, indent=2)
+
     def label(self, uuid):
+        if uuid == GATEWAY:
+            return "第三方网关"
         name = self.state["accounts"].get(uuid, {}).get("name")
         return name or "未命名（%s）" % uuid[:8]
 
     def find(self, key):
+        if key in (GATEWAY, "网关", "第三方网关"):
+            if not self.gateway():
+                raise SwitchError("Claude 里还没有配置第三方网关")
+            return GATEWAY
         hits = [u for u, a in self.state["accounts"].items() if a.get("name") == key]
         if not hits and len(key) >= 4:
-            hits = [u for u in self.state["accounts"] if u.startswith(key)]
+            hits = [u for u in set(self.state["accounts"]) | {self.login()} if u and u.startswith(key)]
         if len(hits) != 1:
             raise SwitchError("没有找到账号“%s”，用 claude-switch list 查看已保存的账号" % key)
         return hits[0]
@@ -248,6 +302,8 @@ class Switcher:
         make_dirs(path)
         for f in self.live_files():
             mirror(f, os.path.join(path, os.path.basename(f)))
+        for name, f in self.mode_files.items():
+            mirror(f, os.path.join(path, name))
         for old in sorted(os.listdir(root))[:-KEEP_BACKUPS]:
             shutil.rmtree(os.path.join(root, old))
         return path
@@ -257,6 +313,9 @@ class Switcher:
             raise SwitchError("备份不完整：%s" % path)
         for f in self.live_files():
             mirror(os.path.join(path, os.path.basename(f)), f)
+        for name, f in self.mode_files.items():
+            if os.path.exists(os.path.join(path, name)):
+                mirror(os.path.join(path, name), f)
 
     def recover(self):
         """上次切换中途被强行终止时，先恢复到切换前。Claude 必须已退出。"""
@@ -292,6 +351,13 @@ class Switcher:
 
     # -- 会话列表 --
 
+    def account_folder(self, uuid):
+        if uuid != GATEWAY:
+            return os.path.join(self.sessions, uuid)
+        config = os.path.join(self.dir3p, "config.json")
+        owner = read_json(config).get("lastKnownAccountUuid") if os.path.exists(config) else None
+        return os.path.join(self.dir3p, "claude-code-sessions", owner or "none")
+
     def org_folder(self, uuid):
         """账号当前组织的会话目录；判断不出来时返回 None。"""
         for path in (self.config, os.path.join(self.profile(uuid), "config.json")):
@@ -299,11 +365,11 @@ class Switcher:
                 cfg = read_json(path)
                 if cfg.get("lastKnownAccountUuid") == uuid and cfg.get("lastActiveOrgUuid"):
                     return os.path.join(self.sessions, uuid, cfg["lastActiveOrgUuid"])
-        folders = [d for d in glob.glob(os.path.join(self.sessions, uuid, "*")) if os.path.isdir(d)]
+        folders = [d for d in glob.glob(os.path.join(self.account_folder(uuid), "*")) if os.path.isdir(d)]
         return folders[0] if len(folders) == 1 else None
 
     def entries(self, uuid):
-        for path in sorted(glob.glob(os.path.join(self.sessions, uuid, "*", "local_*.json"))):
+        for path in sorted(glob.glob(os.path.join(self.account_folder(uuid), "*", "local_*.json"))):
             try:
                 yield path, read_json(path)
             except (SwitchError, OSError):
@@ -328,7 +394,7 @@ class Switcher:
         found = {u: list(self.entries(u)) for u in everyone}
         # 在任何一边删掉的会话都不再带过来；本工具自己从不删除会话
         deleted = {os.path.basename(p)[len("deleted_"):] for u in everyone
-                   for p in glob.glob(os.path.join(self.sessions, u, "*", "deleted_*"))}
+                   for p in glob.glob(os.path.join(self.account_folder(u), "*", "deleted_*"))}
         gone = {d.get("cliSessionId") for items in found.values() for p, d in items if local_id(p) in deleted}
         own = {os.path.basename(p): d for p, d in found[target] if os.path.dirname(p) == folder}
         own_ids = {d.get("cliSessionId") for d in own.values()}
@@ -354,6 +420,8 @@ class Switcher:
         return folder, plan, len(missing)
 
     def sync(self, target, sources, keep):
+        if not sources:
+            return
         folder, plan, missing = self.plan_sync(target, sources)
         if not folder:
             self.say("会话没有同步：还不知道这个账号的会话目录。在 Claude 里打开一次 Code 页，再运行 claude-switch sync。")
@@ -406,7 +474,7 @@ class Switcher:
             self.check_format()
         started = time.time()
         if self.app.running():
-            current = self.active()
+            current = self.login()
             if current and (not self.has_profile(current) or self.state.get("adding")):
                 self.say("第一次保存这个账号，等 %d 秒让 Claude 把登录写完……" % COOKIE_SETTLE)
                 self.app.wait(COOKIE_SETTLE)
@@ -424,7 +492,7 @@ class Switcher:
             try:
                 self.settle_journal()
                 self.check_format()
-                current = self.active()
+                current, used = self.login(), self.active()
                 if current:
                     self.save_profile(current)
                 change(path)
@@ -442,9 +510,9 @@ class Switcher:
                 self.say("没有成功，已恢复到切换前的登录状态。")
                 raise
             os.unlink(self.pending)
-            if current:
+            if used:
                 try:
-                    self.clear_quit_marks(current, started)
+                    self.clear_quit_marks(used, started)
                 except OSError as e:
                     self.say("⚠ 被打断的会话可能会自动继续：%s" % e)
         finally:
@@ -454,12 +522,15 @@ class Switcher:
     def add(self):
         def change(_):
             self.load_profile(None)
+            self.set_mode("1p")  # 否则配置过网关的 Claude 会直接进网关，而不是登录页
             self.state["adding"] = True
         self.run_closed(change)
-        self.say("Claude 已打开登录页。登录另一个账号后，运行 claude-switch name <名称> 给它起名。")
+        self.say("Claude 已打开登录页，登录后回来给新账号起名。")
+        if self.gateway():
+            self.say("如果登录页让你选择，请选 Claude 账号登录，不要选网关。")
 
     def use(self, uuid):
-        if not self.has_profile(uuid):
+        if uuid != GATEWAY and not self.has_profile(uuid):
             raise SwitchError("“%s”还没有保存登录信息" % self.label(uuid))
         if not os.path.exists(self.pending) and self.active() == uuid:
             raise SwitchError("当前已经是“%s”" % self.label(uuid))
@@ -474,8 +545,12 @@ class Switcher:
 
     def switch_and_sync(self, uuid, sources=None):
         def change(backup):
-            if self.active() != uuid:
-                self.load_profile(uuid)
+            if uuid == GATEWAY:
+                self.set_mode("3p")
+            else:
+                if self.login() != uuid:
+                    self.load_profile(uuid)
+                self.set_mode("1p")
             self.state.pop("adding", None)
             # 同步失败只撤销同步，登录照样切换
             try:
@@ -485,13 +560,21 @@ class Switcher:
         self.run_closed(change)
 
     def sync_sources(self, target):
-        return [u for u, a in self.state["accounts"].items() if u != target and a.get("share", True)]
+        shared = [u for u, a in self.state["accounts"].items() if a.get("share", True)]
+        # 网关和订阅账号的会话默认互不同步，打开共享后才双向同步
+        if self.gateway() and self.state.get("gatewayShare"):
+            shared.append(GATEWAY)
+        elif target == GATEWAY:
+            return []
+        return [u for u in shared if u != target]
 
     def name(self, name, uuid=None):
         """给账号起名，默认是当前登录的账号。"""
         uuid = uuid or self.active()
         if not uuid:
             raise SwitchError("Claude 当前没有登录")
+        if uuid == GATEWAY:
+            raise SwitchError("网关不需要起名")
         if any(a.get("name") == name and u != uuid for u, a in self.state["accounts"].items()):
             raise SwitchError("名称“%s”已经被另一个账号用了" % name)
         self.state["accounts"].setdefault(uuid, {})["name"] = name
@@ -499,12 +582,17 @@ class Switcher:
         self.say("已命名为“%s”。" % name)
 
     def share(self, uuid, on):
-        self.state["accounts"][uuid]["share"] = on
+        if uuid == GATEWAY:
+            self.state["gatewayShare"] = on
+        else:
+            self.state["accounts"][uuid]["share"] = on
         self.save_state()
         self.say("“%s”的会话%s同步给其他账号。" % (self.label(uuid), "会" if on else "不会"))
 
     def remove(self, uuid):
-        if uuid == self.active():
+        if uuid == GATEWAY:
+            raise SwitchError("网关是在 Claude 里配置的，请到 Claude 里删除")
+        if uuid == self.login():
             raise SwitchError("不能删除当前登录的账号，先切换到别的账号")
         name = self.label(uuid)
         if os.path.isdir(self.profile(uuid)):
@@ -515,22 +603,37 @@ class Switcher:
 
     def status(self):
         """账号列表和当前状态，菜单栏应用也用它。只读。"""
-        active = self.active()
+        active, login = self.active(), self.login()
         uuids = list(self.state["accounts"])
-        if active and active not in uuids:
-            uuids.insert(0, active)
+        if login and login not in uuids:
+            uuids.insert(0, login)
+
+        def count(u):
+            return len(glob.glob(os.path.join(self.account_folder(u), "*", "local_*.json")))
         accounts = []
         for u in uuids:
             a = self.state["accounts"].get(u, {})
             accounts.append({
                 "id": u, "label": self.label(u), "named": bool(a.get("name")), "active": u == active,
                 "saved": self.has_profile(u), "savedAt": a.get("savedAt"), "share": a.get("share", True),
-                "sessions": len(glob.glob(os.path.join(self.sessions, u, "*", "local_*.json")))})
+                "sessions": count(u), "current": u == login})
+        gateway = self.gateway()
+        if gateway:
+            accounts.append({
+                "id": GATEWAY, "label": self.label(GATEWAY), "named": True, "active": active == GATEWAY,
+                "saved": True, "savedAt": None, "share": bool(self.state.get("gatewayShare")),
+                "sessions": count(GATEWAY), "current": active == GATEWAY, "gateway": gateway["name"],
+                "problem": self.gateway_problem()})
         return {"accounts": accounts, "signedIn": bool(active), "claudeRunning": self.app.running(),
                 "unfinished": os.path.exists(self.pending)}
 
     def rows(self):
         for a in self.status()["accounts"]:
+            if a.get("gateway"):
+                yield a["id"], "%s %s（%s）  会话 %d 条%s" % (
+                    "●" if a["active"] else "○", a["label"], a["gateway"], a["sessions"],
+                    "，" + a["problem"] if a["problem"] else "")
+                continue
             saved = "登录保存于 " + time.strftime("%m-%d %H:%M", time.localtime(a["savedAt"])) \
                 if a["savedAt"] else "登录还没保存"
             yield a["id"], "%s %s  会话 %d 条，%s%s" % (

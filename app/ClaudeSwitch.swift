@@ -14,8 +14,14 @@ struct Account: Decodable, Identifiable, Equatable {
     let savedAt: Double?
     let share: Bool
     let sessions: Int
+    let current: Bool
+    let gateway: String?
+    let problem: String?
+
+    var isGateway: Bool { gateway != nil }
 
     var detail: String {
+        if let gateway { return problem ?? "\(gateway) · \(sessions) 个会话" }
         guard saved else { return "\(sessions) 个会话 · 登录还没保存" }
         return "\(sessions) 个会话" + (share ? "" : " · 会话不共享")
     }
@@ -143,7 +149,9 @@ final class Model: ObservableObject {
 
     func askUse(_ account: Account) async {
         let counts = try? await Script.json(Counts.self, ["use", account.id, "--dry-run", "--json"])
-        ask(.use(account, counts?.text ?? ""))
+        // 网关默认不共享会话，没有要同步的就不提
+        let sync = counts.map { $0.added + $0.updated == 0 && account.isGateway ? "" : $0.text } ?? ""
+        ask(.use(account, sync + (account.problem.map { "\n注意：\($0)，切过去会连不上。" } ?? "")))
     }
 
     func askSync() async {
@@ -162,13 +170,13 @@ final class Model: ObservableObject {
         guard let step else { return }
         switch step {
         case .use(let account, _): await perform("正在切换到“\(account.label)”", ["use", account.id])
-        case .add: await perform("正在打开登录页", ["add"], done: "Claude 已打开登录页。登录后回到这里给新账号起名。")
+        case .add: await perform("正在打开登录页", ["add"])
         case .sync: await perform("正在同步会话", ["sync"])
         case .remove(let account): await perform("正在删除", ["remove", account.id])
         case .rename(let account):
             let name = draft.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { return }
-            await perform("正在保存", account.active ? ["name", "--", name] : ["rename", "--", account.id, name])
+            await perform("正在保存", ["rename", "--", account.id, name])
         }
     }
 
@@ -176,15 +184,15 @@ final class Model: ObservableObject {
         await perform("正在保存", ["share", account.id, on ? "on" : "off"])
     }
 
-    private func perform(_ title: String, _ arguments: [String], done: String? = nil) async {
+    private func perform(_ title: String, _ arguments: [String]) async {
         guard busy == nil else { return }
         (busy, step, result, log) = (title, nil, nil, [])
         do {
-            _ = try await Script.run(arguments) { line in
+            let output = try await Script.run(arguments) { line in
                 Task { @MainActor in self.log.append(line) }
             }
-            await Task.yield()
-            result = (true, done ?? log.suffix(3).joined(separator: "\n"))
+            let lines = output.split(separator: "\n").filter { !$0.hasSuffix("……") }  // 去掉过程提示
+            result = (true, lines.joined(separator: "\n"))
         } catch {
             let undone = log.last { $0.contains("恢复") || $0.contains("还原") }
             result = (false, [error.localizedDescription, undone].compactMap { $0 }.joined(separator: "\n"))
@@ -314,7 +322,8 @@ struct AccountRow: View {
                         .font(.title3).foregroundStyle(account.active ? Color.accentColor : .secondary)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(account.label).fontWeight(account.active ? .semibold : .regular).lineLimit(1)
-                        Text(account.detail).font(.caption).foregroundStyle(.secondary)
+                        Text(account.detail).font(.caption)
+                            .foregroundStyle(account.problem == nil ? Color.secondary : .orange)
                     }
                     Spacer(minLength: 0)
                 }
@@ -324,11 +333,11 @@ struct AccountRow: View {
             .disabled(!account.active && !account.saved)
             .accessibilityLabel(account.active ? "当前账号 \(account.label)" : "切换到 \(account.label)")
             Menu {
-                Button("改名…") { model.ask(.rename(account)) }
-                Toggle("会话同步给其他账号", isOn: Binding(get: { account.share },
+                if !account.isGateway { Button("改名…") { model.ask(.rename(account)) } }
+                Toggle(account.isGateway ? "和订阅账号互相同步会话" : "会话同步给其他账号", isOn: Binding(get: { account.share },
                                                    set: { on in Task { await model.share(account, on) } }))
                     .disabled(!account.saved)
-                if !account.active {
+                if !account.current && !account.isGateway {
                     Divider()
                     Button("删除保存的登录…", role: .destructive) { model.ask(.remove(account)) }
                 }

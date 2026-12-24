@@ -391,6 +391,130 @@ class SyncTest(Base):
         self.assertIn("新增 one", "".join(self.out))
 
 
+class GatewayTest(Base):
+    """Claude 里还配置了第三方网关的情况。"""
+
+    def setUp(self):
+        super().setUp()
+        self.d3 = self.dir + "-3p"
+        library = os.path.join(self.d3, "configLibrary")
+        cs.write_json(os.path.join(library, "_meta.json"), {"appliedId": "g", "entries": [{}]})
+        cs.write_json(os.path.join(library, "g.json"), {
+            "inferenceProvider": "gateway", "inferenceGatewayBaseUrl": "http://gw.example:8317", "inferenceGatewayApiKey": "SECRET"})
+        cs.write_json(os.path.join(self.d3, "config.json"), {"lastKnownAccountUuid": "gw-user"})
+        self.set_mode("1p")
+        self.two_accounts()
+
+    def set_mode(self, mode):
+        for d in (self.dir, self.d3):
+            data = {"mcpServers": {"x": 1}}
+            if mode:
+                data["deploymentMode"] = mode
+            cs.write_json(os.path.join(d, "claude_desktop_config.json"), data)
+
+    def modes(self):
+        return [cs.read_json(os.path.join(d, "claude_desktop_config.json")) for d in (self.dir, self.d3)]
+
+    def assertMode(self, mode):
+        self.assertEqual(self.modes(), [{"mcpServers": {"x": 1}, "deploymentMode": mode}] * 2)
+
+    def gateway_chat(self, name, **extra):
+        cs.write_json(os.path.join(self.d3, "claude-code-sessions", "gw-user", "o", "local_%s.json" % name),
+                      dict({"cliSessionId": "cli-" + name, "title": name, "lastActivityAt": 9}, **extra))
+        cs.write_bytes(os.path.join(self.projects, "p", "cli-%s.jsonl" % name), b"{}")
+
+    def test_switch_to_gateway_and_back(self):
+        self.sw.use(self.sw.find("网关"))
+        self.assertMode("3p")
+        self.assertEqual(self.sw.active(), cs.GATEWAY)
+        self.assertLogin(A)  # 登录原样留着
+        self.sw.use(A)
+        self.assertMode("1p")
+        self.assertEqual(self.sw.active(), A)
+        self.sw.use(cs.GATEWAY)
+        self.sw.use(B)
+        self.assertMode("1p")
+        self.assertLogin(B)
+
+    def test_leaves_gateway_even_if_mode_was_reset(self):
+        self.set_mode(None)
+        self.assertEqual(self.sw.active(), cs.GATEWAY)
+        self.sw.use(A)
+        self.assertMode("1p")
+
+    def test_add_from_gateway_opens_login_page(self):
+        self.sw.use(cs.GATEWAY)
+        self.sw.add()
+        self.assertMode("1p")
+        self.assertIsNone(self.sw.login())
+        self.assertIn("不要选网关", "".join(self.out))
+        # 选错进了网关，也能切回原来的账号
+        self.set_mode("3p")
+        self.sw.use(A)
+        self.assertMode("1p")
+        self.assertLogin(A)
+
+    def test_failure_restores_mode(self):
+        self.sw.use(cs.GATEWAY)
+        with mock.patch.object(self.sw, "save_state", side_effect=OSError("磁盘满了")), self.assertRaises(OSError):
+            self.sw.use(B)
+        self.assertMode("3p")
+        self.assertLogin(A)
+
+    def test_chats_stay_apart_unless_shared(self):
+        self.chat(A, "sub")
+        self.gateway_chat("gw")
+        self.sw.use(cs.GATEWAY)
+        self.sw.use(A)
+        self.assertIsNone(self.entry(A, "gw"))
+        folder = os.path.join(self.d3, "claude-code-sessions", "gw-user", "o")
+        self.assertEqual(os.listdir(folder), ["local_gw.json"])
+        self.sw.share(cs.GATEWAY, True)
+        self.sw.use(cs.GATEWAY)
+        self.assertEqual(sorted(os.listdir(folder)), ["local_gw.json", "local_sub.json"])
+        self.sw.use(A)
+        self.assertIsNotNone(self.entry(A, "gw"))
+
+    def test_interrupted_gateway_chat_does_not_resume(self):
+        self.sw.use(cs.GATEWAY)
+        self.app.on_quit = lambda: self.gateway_chat("busy", interruptedByQuitAt=int(time.time() * 1000) + 5)
+        self.sw.use(A)
+        path = os.path.join(self.d3, "claude-code-sessions", "gw-user", "o", "local_busy.json")
+        self.assertNotIn("interruptedByQuitAt", cs.read_json(path))
+
+    def test_status_has_no_key(self):
+        s = self.sw.status()
+        g = s["accounts"][-1]
+        self.assertEqual((g["id"], g["gateway"], g["active"], g["problem"]), (cs.GATEWAY, "gw.example:8317", False, None))
+        self.assertNotIn("SECRET", json.dumps(s))
+
+    def test_local_gateway_not_running_is_reported(self):
+        import socket
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            path = os.path.join(self.d3, "configLibrary", "g.json")
+            cs.write_json(path, {"inferenceProvider": "gateway", "inferenceGatewayBaseUrl": "http://127.0.0.1:%d" % port})
+            self.assertIn("没有在运行", self.sw.gateway_problem())
+            sock.listen()
+            self.assertIsNone(self.sw.gateway_problem())
+
+    def test_gateway_cannot_be_renamed_or_removed(self):
+        for f in (lambda: self.sw.name("x", cs.GATEWAY), lambda: self.sw.remove(cs.GATEWAY)):
+            with self.assertRaises(cs.SwitchError):
+                f()
+
+
+class NoGatewayTest(Base):
+    def test_mode_files_are_not_created(self):
+        self.two_accounts()
+        self.sw.use(B)
+        self.assertFalse(os.path.exists(self.path("claude_desktop_config.json")))
+        self.assertFalse(os.path.exists(self.dir + "-3p"))
+        with self.assertRaises(cs.SwitchError):
+            self.sw.find("网关")
+
+
 class InterfaceTest(Base):
     """菜单栏应用依赖的输出。"""
 

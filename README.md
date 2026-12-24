@@ -64,6 +64,19 @@ app/build.sh install
 
 账号目录在 `~/Library/Application Support/Claude/claude-code-sessions/`。
 
+## 第三方网关
+
+如果在 Claude 里配置过第三方网关（Gateway、Bedrock 等），它会作为“第三方网关”出现在列表里，可以和订阅账号互相切换：
+
+```bash
+./claude-switch use 网关
+```
+
+- 切换只改 Claude 的 `deploymentMode` 开关，网关地址和密钥仍在 Claude 里管理，这里不读取密钥。
+- 网关和订阅账号的会话默认互不同步，需要时运行 `share 网关 on`。
+- 网关在本机时会检查它是否在运行，没运行会提示。
+- 添加账号时，如果登录页让你选择，请选 Claude 账号登录，不要选网关。
+
 ## 数据与安全
 
 - 登录数据保存在 `~/.claude-switch`，保持 Claude 加密后的原样，权限仅本人可读。**这个目录等同于账号凭证，不要分享或上传。**
