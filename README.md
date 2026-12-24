@@ -1,5 +1,6 @@
 # Claude Switch
 
+[![测试](https://github.com/AGracefulBoy/claude-switch/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/AGracefulBoy/claude-switch/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 在自己的多个 Claude 账号之间切换 **macOS 桌面端**登录，不用重新输验证码，Code 会话列表也跟着走。
@@ -140,6 +141,8 @@ python3 -m unittest discover tests
 ```
 
 测试只在临时目录里用假数据，不碰真实的 Claude。设置环境变量 `CLAUDE_SWITCH_DEMO=<目录>` 后，脚本只读写该目录，并且不会退出或打开 Claude，可以用来试界面。
+
+欢迎提 PR。每个 PR 都会在 GitHub 上自动运行测试并编译应用。
 
 ## 参考
 

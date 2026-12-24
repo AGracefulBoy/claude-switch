@@ -1,0 +1,23 @@
+name: 测试
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: 测试和编译
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: 运行测试
+        run: /usr/bin/python3 -B -m unittest discover tests
+      - name: 编译应用
+        run: app/build.sh
