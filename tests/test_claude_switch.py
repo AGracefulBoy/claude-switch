@@ -391,6 +391,41 @@ class SyncTest(Base):
         self.assertIn("新增 one", "".join(self.out))
 
 
+class InterfaceTest(Base):
+    """菜单栏应用依赖的输出。"""
+
+    def run_json(self, *argv):
+        with mock.patch("builtins.print") as p:
+            cs.run(self.sw, cs.parse(list(argv)))
+        return json.loads(p.call_args[0][0])
+
+    def test_status(self):
+        first = self.run_json("list", "--json")
+        self.assertEqual([(a["id"], a["saved"], a["named"]) for a in first["accounts"]], [(A, False, False)])
+        self.two_accounts()
+        self.chat(A, "one")
+        s = self.run_json("list", "--json")
+        self.assertEqual([(a["label"], a["active"], a["saved"], a["sessions"]) for a in s["accounts"]],
+                         [("甲", True, True, 1), ("乙", False, True, 0)])
+        self.assertTrue(s["signedIn"])
+        self.assertFalse(s["unfinished"])
+
+    def test_preview_counts(self):
+        self.two_accounts()
+        self.chat(A, "one")
+        self.chat(A, "two", transcript=False)
+        self.assertEqual(self.run_json("use", "乙", "--dry-run", "--json"), {"added": 1, "updated": 0, "missing": 1})
+        self.assertEqual(self.run_json("sync", "--dry-run", "--json"), {"added": 0, "updated": 0, "missing": 0})
+        self.assertEqual(self.app.quits, 0)
+
+    def test_rename_other_account(self):
+        self.two_accounts()
+        cs.run(self.sw, cs.parse(["rename", B, "丙"]))
+        self.assertEqual(self.sw.label(B), "丙")
+        with self.assertRaises(cs.SwitchError):
+            cs.run(self.sw, cs.parse(["rename", B, "甲"]))
+
+
 class ProcessTest(unittest.TestCase):
     def app(self, procs):
         app = cs.ClaudeApp()

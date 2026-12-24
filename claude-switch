@@ -487,15 +487,16 @@ class Switcher:
     def sync_sources(self, target):
         return [u for u, a in self.state["accounts"].items() if u != target and a.get("share", True)]
 
-    def name(self, name):
-        uuid = self.active()
+    def name(self, name, uuid=None):
+        """给账号起名，默认是当前登录的账号。"""
+        uuid = uuid or self.active()
         if not uuid:
             raise SwitchError("Claude 当前没有登录")
         if any(a.get("name") == name and u != uuid for u, a in self.state["accounts"].items()):
             raise SwitchError("名称“%s”已经被另一个账号用了" % name)
         self.state["accounts"].setdefault(uuid, {})["name"] = name
         self.save_state()
-        self.say("当前账号已命名为“%s”。" % name)
+        self.say("已命名为“%s”。" % name)
 
     def share(self, uuid, on):
         self.state["accounts"][uuid]["share"] = on
@@ -512,22 +513,37 @@ class Switcher:
         self.save_state()
         self.say("已删除“%s”保存的登录信息，会话没有动。最近的备份里可能还有它的登录数据。" % name)
 
-    def rows(self):
+    def status(self):
+        """账号列表和当前状态，菜单栏应用也用它。只读。"""
         active = self.active()
         uuids = list(self.state["accounts"])
         if active and active not in uuids:
             uuids.insert(0, active)
+        accounts = []
         for u in uuids:
             a = self.state["accounts"].get(u, {})
-            n = len(glob.glob(os.path.join(self.sessions, u, "*", "local_*.json")))
+            accounts.append({
+                "id": u, "label": self.label(u), "named": bool(a.get("name")), "active": u == active,
+                "saved": self.has_profile(u), "savedAt": a.get("savedAt"), "share": a.get("share", True),
+                "sessions": len(glob.glob(os.path.join(self.sessions, u, "*", "local_*.json")))})
+        return {"accounts": accounts, "signedIn": bool(active), "claudeRunning": self.app.running(),
+                "unfinished": os.path.exists(self.pending)}
+
+    def rows(self):
+        for a in self.status()["accounts"]:
             saved = "登录保存于 " + time.strftime("%m-%d %H:%M", time.localtime(a["savedAt"])) \
-                if a.get("savedAt") else "登录还没保存"
-            yield u, "%s %s  会话 %d 条，%s%s" % (
-                "●" if u == active else "○", self.label(u), n, saved, "" if a.get("share", True) else "，会话不共享")
+                if a["savedAt"] else "登录还没保存"
+            yield a["id"], "%s %s  会话 %d 条，%s%s" % (
+                "●" if a["active"] else "○", a["label"], a["sessions"], saved, "" if a["share"] else "，会话不共享")
 
     def list(self):
         for _, text in self.rows():
             self.say(text)
+
+    def preview_counts(self, uuid):
+        _, plan, missing = self.plan_sync(uuid, self.sync_sources(uuid))
+        updated = sum(1 for p in plan if p[3])
+        return {"added": len(plan) - updated, "updated": updated, "missing": missing}
 
     def preview(self, uuid, sources=None):
         folder, plan, missing = self.plan_sync(uuid, self.sync_sources(uuid) if sources is None else sources)
@@ -564,16 +580,21 @@ def parse(argv):
     p = argparse.ArgumentParser(prog="claude-switch",
                                 description="切换 Claude 桌面端账号，会话列表跟着走。不带参数时显示菜单。")
     sub = p.add_subparsers(dest="cmd")
-    sub.add_parser("list", help="列出账号")
+    sub.add_parser("list", help="列出账号").add_argument("--json", action="store_true", help="输出 JSON")
     sub.add_parser("add", help="保存当前账号，并打开登录页添加另一个")
     sub.add_parser("name", help="给当前登录的账号起名").add_argument("name")
+    rename = sub.add_parser("rename", help="给任意已保存的账号改名")
+    rename.add_argument("account")
+    rename.add_argument("name")
     use = sub.add_parser("use", help="切换到某个账号")
     use.add_argument("account")
     use.add_argument("--dry-run", action="store_true", help="只看会同步哪些会话")
+    use.add_argument("--json", action="store_true", help="和 --dry-run 一起用，只输出数量")
     sync = sub.add_parser("sync", help="把其他账号的会话同步到当前账号")
     sync.add_argument("--from", dest="source", action="append", metavar="账号",
                       help="只从指定账号同步，可以是没添加过的旧账号（目录名前几位），可重复")
     sync.add_argument("--dry-run", action="store_true", help="只看会同步哪些会话")
+    sync.add_argument("--json", action="store_true", help="和 --dry-run 一起用，只输出数量")
     share = sub.add_parser("share", help="设置某个账号的会话是否同步给其他账号")
     share.add_argument("account")
     share.add_argument("value", choices=["on", "off"])
@@ -597,14 +618,21 @@ def run(sw, args):
     if args.cmd is None:
         menu(sw)
     elif args.cmd == "list":
-        sw.list()
+        if args.json:
+            print(json.dumps(sw.status(), ensure_ascii=False))
+        else:
+            sw.list()
+    elif args.cmd == "rename":
+        sw.name(args.name, sw.find(args.account))
     elif args.cmd == "add":
         sw.add()
     elif args.cmd == "name":
         sw.name(args.name)
     elif args.cmd == "use":
         uuid = sw.find(args.account)
-        if args.dry_run:
+        if args.dry_run and args.json:
+            print(json.dumps(sw.preview_counts(uuid)))
+        elif args.dry_run:
             sw.preview(uuid)
         else:
             sw.use(uuid)
@@ -612,25 +640,47 @@ def run(sw, args):
         sources = source_folders(sw, args.source) if args.source else None
         if not args.dry_run:
             sw.sync_current(sources)
-        elif sw.active():
-            sw.preview(sw.active(), sources)
-        else:
+        elif not sw.active():
             raise SwitchError("Claude 当前没有登录")
+        elif args.json:
+            print(json.dumps(sw.preview_counts(sw.active())))
+        else:
+            sw.preview(sw.active(), sources)
     elif args.cmd == "share":
         sw.share(sw.find(args.account), args.value == "on")
     elif args.cmd == "remove":
         sw.remove(sw.find(args.account))
 
 
+class DemoApp(ClaudeApp):
+    """演示和界面测试用：只假装退出和打开 Claude。"""
+
+    def running(self):
+        return False
+
+    def inside(self):
+        return False
+
+    def open(self):
+        pass
+
+
+def make_switcher():
+    demo = os.environ.get("CLAUDE_SWITCH_DEMO")
+    if demo:
+        return Switcher(*[os.path.join(demo, d) for d in ("Claude", "home", "projects")], app=DemoApp())
+    user = os.path.expanduser("~")
+    claude_code = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(user, ".claude")
+    return Switcher(os.path.join(user, "Library", "Application Support", "Claude"),
+                    os.path.join(user, ".claude-switch"), os.path.join(claude_code, "projects"), ClaudeApp())
+
+
 def main(argv=None):
     if sys.platform != "darwin":
         sys.exit("只支持 macOS")
     args = parse(argv)
-    user = os.path.expanduser("~")
-    claude_code = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(user, ".claude")
     try:
-        run(Switcher(os.path.join(user, "Library", "Application Support", "Claude"),
-                     os.path.join(user, ".claude-switch"), os.path.join(claude_code, "projects"), ClaudeApp()), args)
+        run(make_switcher(), args)
     except (SwitchError, OSError, subprocess.SubprocessError) as e:
         sys.exit("✗ %s" % e)
     except (KeyboardInterrupt, EOFError):
